@@ -1,12 +1,6 @@
-from email.message import EmailMessage
-import mimetypes
 import os
-import smtplib
-import socket
-import ssl
-from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel
@@ -26,11 +20,6 @@ app.add_middleware(
 
 # Environment variables (Render Dashboard -> Environment mein set karein)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GMAIL_USER = os.getenv("GMAIL_USER")
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD")
-REPORT_TO_EMAIL = os.getenv("REPORT_TO_EMAIL") or GMAIL_USER
-
-MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB limit
 
 if not GROQ_API_KEY:
     print("WARNING: GROQ_API_KEY not set. Set GROQ_API_KEY in Render environment variables.")
@@ -96,55 +85,6 @@ async def get_active_groq_model():
         print("Failed to fetch live models from Groq:", str(e))
 
     return "mixtral-8x7b-32768"
-
-
-def _send_gmail_report(
-    title: str,
-    description: str,
-    image_bytes: Optional[bytes],
-    image_filename: Optional[str],
-    image_content_type: Optional[str],
-) -> None:
-    if not GMAIL_USER or not GMAIL_APP_PASSWORD or not REPORT_TO_EMAIL:
-        raise RuntimeError("Missing GMAIL_USER or GMAIL_APP_PASSWORD environment variable.")
-
-    msg = EmailMessage()
-    msg["Subject"] = f"App Issue: {title}"
-    msg["From"] = GMAIL_USER
-    msg["To"] = REPORT_TO_EMAIL
-
-    body_text = (
-        f"Title: {title}\n\n"
-        f"Description:\n{description}\n\n"
-        "Reported from SinePathshala app."
-    )
-    msg.set_content(body_text)
-
-    if image_bytes:
-        filename = image_filename or "screenshot.jpg"
-        guessed_type, _ = mimetypes.guess_type(filename)
-        mime_type = image_content_type or guessed_type or "application/octet-stream"
-
-        if "/" in mime_type:
-            maintype, subtype = mime_type.split("/", 1)
-        else:
-            maintype, subtype = "application", "octet-stream"
-
-        msg.add_attachment(
-            image_bytes,
-            maintype=maintype,
-            subtype=subtype,
-            filename=filename,
-        )
-
-    smtp_host = "smtp.gmail.com"
-    ipv4_addr = socket.getaddrinfo(smtp_host, 465, socket.AF_INET)[0][4][0]
-    context = ssl.create_default_context()
-
-    with smtplib.SMTP_SSL(host=ipv4_addr, port=465, timeout=25, context=context) as server:
-        server._host = smtp_host
-        server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
-        server.send_message(msg)
 
 
 @app.post("/ask", dependencies=[Depends(verify_client_key)])
@@ -240,51 +180,3 @@ async def ask(req: AskRequest):
     except Exception as e:
         print("Server Error:", str(e))
         raise HTTPException(status_code=500, detail="Internal server error")
-
-
-@app.post("/report-issue", dependencies=[Depends(verify_client_key)])
-async def report_issue(
-    title: str = Form(...),
-    description: str = Form(...),
-    image: Optional[UploadFile] = File(default=None),
-):
-    clean_title = title.strip()
-    clean_description = description.strip()
-
-    if not clean_title or not clean_description:
-        raise HTTPException(status_code=400, detail="Title and description are required.")
-
-    image_bytes: Optional[bytes] = None
-    image_filename: Optional[str] = None
-    image_content_type: Optional[str] = None
-
-    if image is not None:
-        if image.content_type and not image.content_type.startswith("image/"):
-            raise HTTPException(status_code=400, detail="Only image attachments are allowed.")
-
-        image_bytes = await image.read()
-        if len(image_bytes) == 0:
-            image_bytes = None
-        elif len(image_bytes) > MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail="Image size exceeds 5 MB limit.")
-        else:
-            image_filename = image.filename
-            image_content_type = image.content_type
-
-    try:
-        _send_gmail_report(
-            title=clean_title,
-            description=clean_description,
-            image_bytes=image_bytes,
-            image_filename=image_filename,
-            image_content_type=image_content_type,
-        )
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    except smtplib.SMTPAuthenticationError:
-        raise HTTPException(status_code=502, detail="Gmail SMTP authentication failed.")
-    except Exception as e:
-        print("Report email error:", str(e))
-        raise HTTPException(status_code=502, detail="Failed to send report email.")
-
-    return {"status": "ok", "message": "Report submitted successfully."}
