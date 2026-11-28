@@ -2,6 +2,8 @@ from email.message import EmailMessage
 import mimetypes
 import os
 import smtplib
+import socket
+import ssl
 from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -135,7 +137,12 @@ def _send_gmail_report(
             filename=filename,
         )
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+    smtp_host = "smtp.gmail.com"
+    ipv4_addr = socket.getaddrinfo(smtp_host, 465, socket.AF_INET)[0][4][0]
+    context = ssl.create_default_context()
+
+    with smtplib.SMTP_SSL(host=ipv4_addr, port=465, timeout=25, context=context) as server:
+        server._host = smtp_host
         server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
         server.send_message(msg)
 
