@@ -2,4 +2,3 @@ fastapi==0.102.0
 uvicorn[standard]==0.23.1
 httpx==0.24.1
 pydantic==1.10.12
-python-multipart==0.0.9
