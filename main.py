@@ -1,4 +1,5 @@
 import os
+import re
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,7 +10,6 @@ from auth import verify_client_key
 
 app = FastAPI(title="SinePathshala Backend - FastAPI")
 
-# Allow CORS (restrict in production)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,7 +18,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Environment variables (Render Dashboard -> Environment mein set karein)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
@@ -29,14 +28,9 @@ class AskRequest(BaseModel):
     question: str
 
 
-# ==========================================
-# SMART AUTO-MODEL SELECTOR
-# ==========================================
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "mixtral-8x7b-32768",
-    "gemma2-9b-it",
 ]
 
 cached_working_model = None
@@ -75,6 +69,7 @@ async def get_active_groq_model():
                             "classification",
                             "canopylabs",
                             "orpheus",
+                            "qwen",
                         ]
                     ):
                         cached_working_model = model
@@ -84,12 +79,31 @@ async def get_active_groq_model():
     except Exception as e:
         print("Failed to fetch live models from Groq:", str(e))
 
-    return "mixtral-8x7b-32768"
+    return "llama-3.1-8b-instant"
+
+
+def _has_gibberish_loop(text: str) -> bool:
+    words = text.strip().split()
+    if len(words) >= 6:
+        # Agar koi ek word 4 ya usse zyada baar repeat ho raha ho
+        freq = {}
+        for w in words:
+            freq[w] = freq.get(w, 0) + 1
+            if freq[w] >= 4:
+                return True
+    # Agar ek hi syllable/pattern baar-baar chipak kar repeat ho raha ho
+    if re.search(r"(.{2,6})\1{3,}", text):
+        return True
+    return False
 
 
 @app.post("/ask", dependencies=[Depends(verify_client_key)])
 async def ask(req: AskRequest):
     global cached_working_model
+
+    clean_question = req.question.strip()
+    if not clean_question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
     if not GROQ_API_KEY:
         raise HTTPException(
@@ -116,28 +130,27 @@ async def ask(req: AskRequest):
                     "- आपको हमेशा सरल हिंदी (Devanagari script — हिंदी टेक्स्ट) में ही जवाब देना है।\n"
                     "- जहां ज़रूरी हो, वहां वैज्ञानिक शब्दों (scientific terms) और फॉर्मूलों के अंग्रेज़ी शब्द साथ में लिखें ताकि UP Board के छात्र आसानी से समझ सकें (जैसे: बल (Force), त्वरण (Acceleration), प्रकाश संश्लेषण (Photosynthesis), विद्युत धारा (Electric Current))।\n"
                     "- कठिन किताबी या भारी संस्कृतनिष्ठ हिंदी का उपयोग न करें। ऐसे समझाएं जैसे कोई भारतीय शिक्षक अपने छात्र को सरल और रोज़मर्रा की भाषा में समझा रहा हो।\n"
-                    "- पूरा जवाब Roman/English script (Hinglish) में न लिखें — वाक्य हिंदी (देवनागरी) में ही होने चाहिए।\n\n"
+                    "- शब्दों या अक्षरों को बार-बार न दोहराएं। अर्थपूर्ण और साफ़ हिंदी लिखें।\n\n"
                     "SCOPE RULE:\n"
                     "आप केवल Physics, Chemistry, Biology, Mathematics, Astronomy, Engineering और Technology से जुड़े सवालों के जवाब देते हैं।\n"
-                    "यदि छात्र कोई अन्य विषय पूछे, तो विनम्रता से हिंदी में कहें:\n"
-                    "'मैं आपका Science ट्यूटर हूँ। आइए विज्ञान या तकनीक (Technology) से जुड़ा कुछ नया सीखें!'\n\n"
+                    "यदि छात्र कोई अन्य विषय पूछे या केवल 'hi' कहे, तो विनम्रता से हिंदी में कहें:\n"
+                    "'नमस्ते! मैं आपका Science ट्यूटर हूँ। Physics, Chemistry, Biology या रोज़मर्रा के विज्ञान से जुड़ा अपना सवाल पूछिए!'\n\n"
                     "ANSWER STYLE RULES:\n"
                     "- जवाब संक्षिप्त, स्पष्ट और रोचक रखें (4 से 7 वाक्य)।\n"
-                    "- पहले मुख्य अवधारणा (main concept) को आसान कहानी या मज़ेदार तथ्य की तरह समझाएं।\n"
+                    "- पहले मुख्य अवधारणा (main concept) को आसान उदाहरण से समझाएं।\n"
                     "- रोज़मर्रा के भारतीय जीवन (daily life) से जुड़ा एक आसान उदाहरण ज़रूर दें।\n"
-                    "- यह भी बताएं कि यह सिद्धांत तकनीक या दैनिक जीवन में कहाँ काम आता है।\n"
                     "- अंत में छात्र की जिज्ञासा बढ़ाने के लिए 1 छोटा सोचने वाला सवाल हिंदी में पूछें।\n\n"
                     "TONE & LENGTH:\n"
-                    "- दोस्ताना, प्रेरक और व्यावहारिक लहजा रखें (जैसे बड़ा भाई या बड़ी बहन समझा रहे हों)।\n"
-                    "- 130 शब्दों से अधिक न लिखें और छोटे-छोटे पैराग्राफ (1-2 लाइन) का उपयोग करें।"
+                    "- दोस्ताना, प्रेरक और व्यावहारिक लहजा रखें।\n"
+                    "- 130 शब्दों से अधिक न लिखें।"
                 ),
             },
             {
                 "role": "user",
-                "content": req.question,
+                "content": clean_question,
             },
         ],
-        "temperature": 0.4,
+        "temperature": 0.2,
         "max_tokens": 450,
     }
 
@@ -166,17 +179,24 @@ async def ask(req: AskRequest):
 
         data = resp.json()
 
-        if "choices" not in data:
+        if "choices" not in data or not data["choices"]:
             print("Invalid Groq response:", data)
             raise HTTPException(status_code=502, detail="Invalid Groq response")
 
-        answer = data["choices"][0]["message"]["content"]
+        answer = (data["choices"][0]["message"]["content"] or "").strip()
+        if not answer or _has_gibberish_loop(answer):
+            cached_working_model = None
+            return {
+                "answer": "नमस्ते! मैं आपका Science ट्यूटर हूँ। कृपया अपना विज्ञान या तकनीक (Science / Technology) से जुड़ा सवाल साफ़ शब्दों में पूछें।"
+            }
+
         return {"answer": answer}
 
+    except HTTPException:
+        raise
     except httpx.RequestError as e:
         print("HTTPX Error:", str(e))
         raise HTTPException(status_code=502, detail="Upstream communication failed")
-
     except Exception as e:
         print("Server Error:", str(e))
         raise HTTPException(status_code=500, detail="Internal server error")
