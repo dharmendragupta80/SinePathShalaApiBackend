@@ -58,18 +58,22 @@ async def get_candidate_models() -> list[str]:
 
                 for model in active_ids:
                     model_lower = model.lower()
-                    if not any(
-                        kw in model_lower
-                        for kw in [
-                            "whisper",
-                            "llava",
-                            "guard",
-                            "embed",
-                            "classification",
-                            "canopylabs",
-                            "orpheus",
-                        ]
-                    ) and model not in ordered:
+                    if (
+                        not any(
+                            kw in model_lower
+                            for kw in [
+                                "whisper",
+                                "llava",
+                                "guard",
+                                "embed",
+                                "classification",
+                                "canopylabs",
+                                "orpheus",
+                                "qwen",
+                            ]
+                        )
+                        and model not in ordered
+                    ):
                         ordered.append(model)
     except Exception as e:
         print("Failed to fetch live models from Groq:", str(e))
@@ -106,10 +110,9 @@ async def _call_groq_chat(model: str, question: str) -> str | None:
             {
                 "role": "system",
                 "content": (
-                    "आप SinePathshala AI हैं — UP Board के छात्रों के लिए एक मददगार विज्ञान (Science) शिक्षक।\n"
-                    "- सरल हिंदी (Devanagari) में स्पष्ट और साफ़ उत्तर दें, और ज़रूरी वैज्ञानिक शब्दों के साथ अंग्रेज़ी शब्द भी लिखें।\n"
-                    "- शब्दों या वाक्यों को बार-बार न दोहराएं।\n"
-                    "- यदि सवाल Physics, Chemistry, Biology, Maths या Technology से जुड़ा है, तो सीधा और पूरा उत्तर दें।"
+                    "आप SinePathshala AI हैं, UP Board के छात्रों के विज्ञान शिक्षक। "
+                    "सीधा, साफ़ और सरल हिंदी में उत्तर दें और वैज्ञानिक शब्दों के साथ अंग्रेज़ी शब्द भी लिखें। "
+                    "बिना किसी भूमिका या दोहराव के सीधे विषय समझाएं।"
                 ),
             },
             {
@@ -117,8 +120,8 @@ async def _call_groq_chat(model: str, question: str) -> str | None:
                 "content": question,
             },
         ],
-        "temperature": 0.3,
-        "max_tokens": 700,
+        "temperature": 0.25,
+        "max_tokens": 900,
     }
 
     async with httpx.AsyncClient(timeout=30.0) as client:
@@ -138,8 +141,8 @@ async def _call_groq_chat(model: str, question: str) -> str | None:
         return None
 
     answer = (data["choices"][0]["message"]["content"] or "").strip()
-    if not answer or _has_gibberish_loop(answer):
-        print(f"Model {model} returned empty/repetitive answer.")
+    if not answer or len(answer) < 25 or _has_gibberish_loop(answer):
+        print(f"Model {model} returned incomplete/repetitive answer.")
         return None
 
     return answer
