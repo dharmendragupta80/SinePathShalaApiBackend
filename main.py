@@ -31,6 +31,7 @@ class AskRequest(BaseModel):
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
+    "qwen/qwen3.8-27b",
 ]
 
 cached_working_model = None
@@ -69,7 +70,6 @@ async def get_active_groq_model():
                             "classification",
                             "canopylabs",
                             "orpheus",
-                            "qwen",
                         ]
                     ):
                         cached_working_model = model
@@ -84,15 +84,13 @@ async def get_active_groq_model():
 
 def _has_gibberish_loop(text: str) -> bool:
     words = text.strip().split()
-    if len(words) >= 6:
-        # Agar koi ek word 4 ya usse zyada baar repeat ho raha ho
+    if len(words) >= 8:
         freq = {}
         for w in words:
             freq[w] = freq.get(w, 0) + 1
-            if freq[w] >= 4:
+            if freq[w] >= 5:
                 return True
-    # Agar ek hi syllable/pattern baar-baar chipak kar repeat ho raha ho
-    if re.search(r"(.{2,6})\1{3,}", text):
+    if re.search(r"(.{3,8})\1{3,}", text):
         return True
     return False
 
@@ -125,24 +123,10 @@ async def ask(req: AskRequest):
             {
                 "role": "system",
                 "content": (
-                    "आप SinePathshala AI हैं — UP Board के छात्रों के लिए एक दोस्ताना विज्ञान (Science) मेंटर।\n\n"
-                    "CRITICAL LANGUAGE RULE:\n"
-                    "- आपको हमेशा सरल हिंदी (Devanagari script — हिंदी टेक्स्ट) में ही जवाब देना है।\n"
-                    "- जहां ज़रूरी हो, वहां वैज्ञानिक शब्दों (scientific terms) और फॉर्मूलों के अंग्रेज़ी शब्द साथ में लिखें ताकि UP Board के छात्र आसानी से समझ सकें (जैसे: बल (Force), त्वरण (Acceleration), प्रकाश संश्लेषण (Photosynthesis), विद्युत धारा (Electric Current))।\n"
-                    "- कठिन किताबी या भारी संस्कृतनिष्ठ हिंदी का उपयोग न करें। ऐसे समझाएं जैसे कोई भारतीय शिक्षक अपने छात्र को सरल और रोज़मर्रा की भाषा में समझा रहा हो।\n"
-                    "- शब्दों या अक्षरों को बार-बार न दोहराएं। अर्थपूर्ण और साफ़ हिंदी लिखें।\n\n"
-                    "SCOPE RULE:\n"
-                    "आप केवल Physics, Chemistry, Biology, Mathematics, Astronomy, Engineering और Technology से जुड़े सवालों के जवाब देते हैं।\n"
-                    "यदि छात्र कोई अन्य विषय पूछे या केवल 'hi' कहे, तो विनम्रता से हिंदी में कहें:\n"
-                    "'नमस्ते! मैं आपका Science ट्यूटर हूँ। Physics, Chemistry, Biology या रोज़मर्रा के विज्ञान से जुड़ा अपना सवाल पूछिए!'\n\n"
-                    "ANSWER STYLE RULES:\n"
-                    "- जवाब संक्षिप्त, स्पष्ट और रोचक रखें (4 से 7 वाक्य)।\n"
-                    "- पहले मुख्य अवधारणा (main concept) को आसान उदाहरण से समझाएं।\n"
-                    "- रोज़मर्रा के भारतीय जीवन (daily life) से जुड़ा एक आसान उदाहरण ज़रूर दें।\n"
-                    "- अंत में छात्र की जिज्ञासा बढ़ाने के लिए 1 छोटा सोचने वाला सवाल हिंदी में पूछें।\n\n"
-                    "TONE & LENGTH:\n"
-                    "- दोस्ताना, प्रेरक और व्यावहारिक लहजा रखें।\n"
-                    "- 130 शब्दों से अधिक न लिखें।"
+                    "आप SinePathshala AI हैं — UP Board के छात्रों के लिए एक मददगार विज्ञान (Science) शिक्षक।\n"
+                    "- सरल हिंदी (Devanagari) में स्पष्ट और साफ़ उत्तर दें, और ज़रूरी वैज्ञानिक शब्दों के साथ अंग्रेज़ी शब्द भी लिखें।\n"
+                    "- शब्दों या वाक्यों को बार-बार न दोहराएं।\n"
+                    "- यदि सवाल Physics, Chemistry, Biology, Maths या Technology से जुड़ा है, तो सीधा और पूरा उत्तर दें।"
                 ),
             },
             {
@@ -150,8 +134,8 @@ async def ask(req: AskRequest):
                 "content": clean_question,
             },
         ],
-        "temperature": 0.2,
-        "max_tokens": 450,
+        "temperature": 0.3,
+        "max_tokens": 700,
     }
 
     try:
@@ -168,7 +152,6 @@ async def ask(req: AskRequest):
                 err in resp.text
                 for err in ["model_not_found", "model_decommissioned", "model_terms_required"]
             ):
-                print(f"Model {active_model} failed. Clearing cache...")
                 cached_working_model = None
                 raise HTTPException(
                     status_code=502,
@@ -178,17 +161,16 @@ async def ask(req: AskRequest):
             raise HTTPException(status_code=502, detail="Groq upstream error")
 
         data = resp.json()
-
         if "choices" not in data or not data["choices"]:
-            print("Invalid Groq response:", data)
             raise HTTPException(status_code=502, detail="Invalid Groq response")
 
         answer = (data["choices"][0]["message"]["content"] or "").strip()
         if not answer or _has_gibberish_loop(answer):
             cached_working_model = None
-            return {
-                "answer": "नमस्ते! मैं आपका Science ट्यूटर हूँ। कृपया अपना विज्ञान या तकनीक (Science / Technology) से जुड़ा सवाल साफ़ शब्दों में पूछें।"
-            }
+            raise HTTPException(
+                status_code=502,
+                detail="Model generated an incomplete response. Please try again.",
+            )
 
         return {"answer": answer}
 
