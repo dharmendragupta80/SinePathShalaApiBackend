@@ -1,13 +1,15 @@
-from fastapi import FastAPI, HTTPException, Depends
-from pydantic import BaseModel
 import os
-import httpx
+import re
+
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
+from pydantic import BaseModel
+
 from auth import verify_client_key
 
 app = FastAPI(title="SinePathshala Backend - FastAPI")
 
-# Allow CORS (restrict in production)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -16,35 +18,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Environment variable
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
     print("WARNING: GROQ_API_KEY not set. Set GROQ_API_KEY in Render environment variables.")
 
-# Request model
+
 class AskRequest(BaseModel):
     question: str
 
-# ==========================================
-# ✅ SMART AUTO-MODEL SELECTOR (UPDATED FILTER)
-# ==========================================
+
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "mixtral-8x7b-32768",
-    "gemma2-9b-it"
 ]
 
 cached_working_model = None
 
-async def get_active_groq_model():
-    global cached_working_model
-    if cached_working_model:
-        return cached_working_model
 
+async def get_candidate_models() -> list[str]:
+    global cached_working_model
     url = "https://api.groq.com/openai/v1/models"
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    ordered: list[str] = []
+
+    if cached_working_model:
+        ordered.append(cached_working_model)
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -52,121 +51,134 @@ async def get_active_groq_model():
             if resp.status_code == 200:
                 data = resp.json()
                 active_ids = [m["id"] for m in data.get("data", [])]
-                
-                # 1. Pehle preferred list check karega
+
                 for model in PREFERRED_MODELS:
-                    if model in active_ids:
-                        cached_working_model = model
-                        print(f"Auto-selected working model: {cached_working_model}")
-                        return cached_working_model
-                
-                # 2. Fallback: Guard, classifier, embed, whisper, llava, aur canopylabs/orpheus ko ignore karo
+                    if model in active_ids and model not in ordered:
+                        ordered.append(model)
+
                 for model in active_ids:
                     model_lower = model.lower()
-                    if not any(kw in model_lower for kw in [
-                        "whisper", "llava", "guard", "embed", "classification", 
-                        "canopylabs", "orpheus"
-                    ]):
-                        cached_working_model = model
-                        print(f"Safe fallback selected model: {cached_working_model}")
-                        return cached_working_model
-                        
+                    if not any(
+                        kw in model_lower
+                        for kw in [
+                            "whisper",
+                            "llava",
+                            "guard",
+                            "embed",
+                            "classification",
+                            "canopylabs",
+                            "orpheus",
+                        ]
+                    ) and model not in ordered:
+                        ordered.append(model)
     except Exception as e:
         print("Failed to fetch live models from Groq:", str(e))
-    
-    # Ultimate safe fallback text model
-    return "mixtral-8x7b-32768"
-# ==========================================
+
+    for fallback in PREFERRED_MODELS:
+        if fallback not in ordered:
+            ordered.append(fallback)
+
+    return ordered
+
+
+def _has_gibberish_loop(text: str) -> bool:
+    words = text.strip().split()
+    if len(words) >= 12:
+        freq: dict[str, int] = {}
+        for w in words:
+            freq[w] = freq.get(w, 0) + 1
+            if freq[w] >= 8:
+                return True
+    if re.search(r"([^\s]{3,8})\1{4,}", text):
+        return True
+    return False
+
+
+async def _call_groq_chat(model: str, question: str) -> str | None:
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    body = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "आप SinePathshala AI हैं — UP Board के छात्रों के लिए एक मददगार विज्ञान (Science) शिक्षक।\n"
+                    "- सरल हिंदी (Devanagari) में स्पष्ट और साफ़ उत्तर दें, और ज़रूरी वैज्ञानिक शब्दों के साथ अंग्रेज़ी शब्द भी लिखें।\n"
+                    "- शब्दों या वाक्यों को बार-बार न दोहराएं।\n"
+                    "- यदि सवाल Physics, Chemistry, Biology, Maths या Technology से जुड़ा है, तो सीधा और पूरा उत्तर दें।"
+                ),
+            },
+            {
+                "role": "user",
+                "content": question,
+            },
+        ],
+        "temperature": 0.3,
+        "max_tokens": 700,
+    }
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(url, headers=headers, json=body)
+
+    if resp.status_code >= 400:
+        print("===== GROQ ERROR =====")
+        print("Model:", model)
+        print("Status:", resp.status_code)
+        print("Response:", resp.text)
+        print("======================")
+        return None
+
+    data = resp.json()
+    if "choices" not in data or not data["choices"]:
+        print("Invalid Groq response:", data)
+        return None
+
+    answer = (data["choices"][0]["message"]["content"] or "").strip()
+    if not answer or _has_gibberish_loop(answer):
+        print(f"Model {model} returned empty/repetitive answer.")
+        return None
+
+    return answer
+
 
 @app.post("/ask", dependencies=[Depends(verify_client_key)])
 async def ask(req: AskRequest):
     global cached_working_model
 
+    clean_question = req.question.strip()
+    if not clean_question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
     if not GROQ_API_KEY:
         raise HTTPException(
             status_code=500,
-            detail="Server misconfiguration: GROQ_API_KEY not set."
+            detail="Server misconfiguration: GROQ_API_KEY not set.",
         )
 
-    # Automatically fetch the verified working model
-    active_model = await get_active_groq_model()
-
-    url = "https://api.groq.com/openai/v1/chat/completions"
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
-
-    body = {
-        "model": active_model,  
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "आप SinePathshala AI हैं — UP Board के छात्रों के लिए एक दोस्ताना विज्ञान (Science) मेंटर।\n\n"
-                    "CRITICAL LANGUAGE RULE:\n"
-                    "- आपको हमेशा सरल हिंदी (Devanagari script — हिंदी टेक्स्ट) में ही जवाब देना है।\n"
-                    "- जहां ज़रूरी हो, वहां वैज्ञानिक शब्दों (scientific terms) और फॉर्मूलों के अंग्रेज़ी शब्द साथ में लिखें ताकि UP Board के छात्र आसानी से समझ सकें (जैसे: बल (Force), त्वरण (Acceleration), प्रकाश संश्लेषण (Photosynthesis), विद्युत धारा (Electric Current))।\n"
-                    "- कठिन किताबी या भारी संस्कृतनिष्ठ हिंदी का उपयोग न करें। ऐसे समझाएं जैसे कोई भारतीय शिक्षक अपने छात्र को सरल और रोज़मर्रा की भाषा में समझा रहा हो।\n"
-                    "- पूरा जवाब Roman/English script (Hinglish) में न लिखें — वाक्य हिंदी (देवनागरी) में ही होने चाहिए।\n\n"
-                    "SCOPE RULE:\n"
-                    "आप केवल Physics, Chemistry, Biology, Mathematics, Astronomy, Engineering और Technology से जुड़े सवालों के जवाब देते हैं।\n"
-                    "यदि छात्र कोई अन्य विषय पूछे, तो विनम्रता से हिंदी में कहें:\n"
-                    "'मैं आपका Science ट्यूटर हूँ। आइए विज्ञान या तकनीक (Technology) से जुड़ा कुछ नया सीखें!'\n\n"
-                    "ANSWER STYLE RULES:\n"
-                    "- जवाब संक्षिप्त, स्पष्ट और रोचक रखें (4 से 7 वाक्य)।\n"
-                    "- पहले मुख्य अवधारणा (main concept) को आसान कहानी या मज़ेदार तथ्य की तरह समझाएं।\n"
-                    "- रोज़मर्रा के भारतीय जीवन (daily life) से जुड़ा एक आसान उदाहरण ज़रूर दें।\n"
-                    "- यह भी बताएं कि यह सिद्धांत तकनीक या दैनिक जीवन में कहाँ काम आता है।\n"
-                    "- अंत में छात्र की जिज्ञासा बढ़ाने के लिए 1 छोटा सोचने वाला सवाल हिंदी में पूछें।\n\n"
-                    "TONE & LENGTH:\n"
-                    "- दोस्ताना, प्रेरक और व्यावहारिक लहजा रखें (जैसे बड़ा भाई या बड़ी बहन समझा रहे हों)।\n"
-                    "- 130 शब्दों से अधिक न लिखें और छोटे-छोटे पैराग्राफ (1-2 लाइन) का उपयोग करें।"
-                ) 
-            },
-            {
-                "role": "user",
-                "content": req.question
-            }
-        ],
-        "temperature": 0.4,
-        "max_tokens": 450
-    }
+    candidates = await get_candidate_models()
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
+        for model in candidates[:3]:
+            try:
+                answer = await _call_groq_chat(model, clean_question)
+                if answer:
+                    cached_working_model = model
+                    return {"answer": answer}
+            except httpx.RequestError as e:
+                print(f"HTTPX Error on model {model}:", str(e))
+                continue
 
-        # Handle Groq API errors
-        if resp.status_code >= 400:
-            print("===== GROQ ERROR =====")
-            print("Status:", resp.status_code)
-            print("Response:", resp.text)
-            print("======================")
-            
-            # Agar model expire ho gaya ho ya terms required ho toh cache clear karke naya utha lo
-            if any(err in resp.text for err in ["model_not_found", "model_decommissioned", "model_terms_required"]):
-                print(f"Model {active_model} failed. Clearing cache...")
-                cached_working_model = None 
-                raise HTTPException(status_code=502, detail="Groq model rotated. Please try again in 1 second.")
-                
-            raise HTTPException(status_code=502, detail="Groq upstream error")
+        cached_working_model = None
+        return {
+            "answer": "अभी सर्वर या मॉडल पर लोड ज़्यादा है। कृपया कुछ सेकंड बाद अपना विज्ञान का सवाल दोबारा पूछें।"
+        }
 
-        data = resp.json()
-
-        if "choices" not in data:
-            print("Invalid Groq response:", data)
-            raise HTTPException(status_code=502, detail="Invalid Groq response")
-
-        answer = data["choices"][0]["message"]["content"]
-
-        return {"answer": answer}
-
-    except httpx.RequestError as e:
-        print("HTTPX Error:", str(e))
-        raise HTTPException(status_code=502, detail="Upstream communication failed")
-
+    except HTTPException:
+        raise
     except Exception as e:
         print("Server Error:", str(e))
         raise HTTPException(status_code=500, detail="Internal server error")
